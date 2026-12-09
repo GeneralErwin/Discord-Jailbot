@@ -4,5 +4,6 @@ pub mod github_changelog;
 pub mod jail;
 pub mod quarantine;
 pub mod ratelimit;
+pub mod website_sync;
 
 pub use jail::JailService;

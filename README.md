@@ -19,7 +19,7 @@ A Discord moderation bot written in **Rust**, using Twilight and SQLite. Designe
 | `/unjail` | Configured Moderator role, or owner | Release a lower-ranked member and restore their previous state. |
 | `/set moderator role` | Administrator or owner | Choose who may jail members below their highest role. |
 | `/setlogs` | Administrator or owner | Set the moderation log channel. |
-| `/prisoner list` (`/prisoners` alias) | Manage Roles | Browse, inspect, and release jailed members with a paginated XP-style terminal panel. |
+| `/prisoner list` | Manage Roles | Browse, inspect, and release jailed members with a paginated XP-style terminal panel. |
 | `/jailinfo` | Manage Roles | Show a member's jail history. |
 | `/jailconfig` | Administrator or owner | Show the server's jail configuration. |
 | `/sanitize` | Administrator or owner | Scan channels and repair incorrect `Prisoner` role permissions. |
@@ -34,7 +34,7 @@ Command replies and moderation logs use branded embeds with navigation buttons. 
 ### Jail state
 
 - One active sentence per member per server, enforced by a partial unique index.
-- `/prisoner list` opens a private, paginated XP-style roster with member avatars, arrest reason, arrest time and expiry. Inspect opens the saved jail record and role/permission snapshots; Release opens a confirmation prompt. The legacy `/prisoners` command remains as an alias.
+- `/prisoner list` opens a private, paginated XP-style roster with member avatars, arrest reason, arrest time and expiry, using the generated terminal image in `assets/prisoner_terminal.png`. Inspect opens the saved jail record and role/permission snapshots; Release opens a confirmation prompt.
 - Original roles (with positions and restore flags) and nickname are saved before anything changes.
 - Restrictions are applied through the **Prisoner role** alone, so jailing costs a handful of API calls instead of one per channel. Outside the jail channel the role denies viewing, sending, thread replies, thread creation and reactions; inside it the role may only read and send plain text. Legacy records that still hold member overwrites are restored on release.
 - The database record is written **before** Discord is modified, and a release is only marked complete **after** roles, nickname and overwrites are restored. A crash in the middle leaves a record that the next repair pass finishes.
@@ -113,6 +113,10 @@ DISCORD_TOKEN=YOUR_BOT_TOKEN
 GITHUB_REPOSITORY=owner/repository
 # Optional for public repos; required for private repos and higher API limits
 GITHUB_TOKEN=YOUR_GITHUB_TOKEN
+# Optional website control plane. Leave unset to disable website sync.
+CONTROL_PLANE_URL=https://your-domain.example
+CONTROL_PLANE_KEY_ID=production-2026
+CONTROL_PLANE_SECRET=BASE64_SECRET_SHARED_WITH_WEBSITE
 ```
 
 **Never publish your bot token or commit your `.env` file.** The `.gitignore` in this repository already excludes `.env`, `data/` and `target/`.
@@ -120,6 +124,12 @@ GITHUB_TOKEN=YOUR_GITHUB_TOKEN
 Optional: set `RUST_LOG` to change log verbosity, for example `RUST_LOG=discord_bot=debug`.
 
 The bot creates its database automatically at `data/jail.sqlite3` and applies migrations on startup.
+
+### Website control plane
+
+The optional website adapter keeps the Rust process and SQLite database in charge of bot behavior. Configure `CONTROL_PLANE_URL`, `CONTROL_PLANE_KEY_ID`, and `CONTROL_PLANE_SECRET` to enable signed inventory, heartbeat, config polling, and the durable config outbox. The key ID and secret must match `BOT_API_KEY_ID` and `BOT_API_SECRET` in the website deployment. Use an HTTPS origin and a distinct random secret of at least 32 bytes; never reuse the Discord bot token. Migration `0004_control_plane_sync.sql` runs through the existing SQLx migration runner.
+
+See the web project's `docs/bot-api.md` for the request protocol and `docs/rust-adapter.md` for deployment and verification steps. If the control-plane variables are unset, the adapter stays off and existing bot behavior remains available.
 
 ## Discord setup
 

@@ -5,7 +5,10 @@ use std::time::{Duration, Instant};
 
 use twilight_http::Client as HttpClient;
 use twilight_model::{
-    channel::permission_overwrite::PermissionOverwriteType as ChannelPermissionOverwriteType,
+    channel::{
+        ChannelType,
+        permission_overwrite::PermissionOverwriteType as ChannelPermissionOverwriteType,
+    },
     guild::Permissions,
     http::permission_overwrite::{PermissionOverwrite, PermissionOverwriteType},
     id::{
@@ -633,6 +636,133 @@ pub struct ReconcileOutcome {
     pub updated: usize,
     /// Whether the pass stopped at its budget with work still pending.
     pub truncated: bool,
+}
+
+/// Applies the jail role/channel permissions requested through the website.
+/// This path is strict: a website revision is not acknowledged until every
+/// channel overwrite has been verified or updated successfully.
+pub async fn apply_website_jail_configuration(
+    http: &HttpClient,
+    pool: &SqlitePool,
+    guild_id: Id<GuildMarker>,
+) -> anyhow::Result<usize> {
+    let guild_id_string = guild_id.to_string();
+    let config = crate::database::config_repository::get_guild_config(pool, &guild_id_string)
+        .await?
+        .context("Website jail configuration was not stored")?;
+
+    if !config.setup_complete {
+        return Ok(0);
+    }
+
+    let prisoner_role_id = config
+        .prisoner_role_id
+        .as_deref()
+        .context("Prisoner role is not configured")?
+        .parse::<u64>()
+        .context("Invalid saved Prisoner role ID")?;
+    let prisoner_role_id = Id::<RoleMarker>::new(prisoner_role_id);
+    let jail_channel_id = config
+        .jail_channel_id
+        .as_deref()
+        .context("Jail channel is not configured")?
+        .parse::<u64>()
+        .context("Invalid saved jail channel ID")?;
+    let jail_channel_id = Id::<ChannelMarker>::new(jail_channel_id);
+
+    let roles = ratelimit::guard(Lane::Read, http.roles(guild_id))
+        .await?
+        .models()
+        .await?;
+    let prisoner_role = roles
+        .iter()
+        .find(|role| role.id == prisoner_role_id)
+        .context("The configured Prisoner role does not belong to this server")?;
+    if prisoner_role.managed {
+        bail!("The Prisoner role must be a regular, non-managed role");
+    }
+    if prisoner_role
+        .permissions
+        .contains(Permissions::ADMINISTRATOR)
+    {
+        bail!("The Prisoner role must not have Administrator permission");
+    }
+
+    let bot_user = http.current_user().await?.model().await?;
+    let bot_member = ratelimit::guard(Lane::Read, http.guild_member(guild_id, bot_user.id))
+        .await?
+        .model()
+        .await?;
+    let everyone_id: Id<RoleMarker> = guild_id.cast();
+    let everyone = roles
+        .iter()
+        .find(|role| role.id == everyone_id)
+        .context("Could not find the @everyone role")?;
+    let mut bot_permissions = everyone.permissions;
+    let mut bot_highest_position = 0_i64;
+    for role_id in &bot_member.roles {
+        if let Some(role) = roles.iter().find(|role| role.id == *role_id) {
+            bot_permissions |= role.permissions;
+            bot_highest_position = bot_highest_position.max(role.position);
+        }
+    }
+    if !bot_permissions.contains(Permissions::ADMINISTRATOR)
+        && (!bot_permissions.contains(Permissions::MANAGE_ROLES)
+            || !bot_permissions.contains(Permissions::MANAGE_CHANNELS))
+    {
+        bail!("The bot needs Manage Roles and Manage Channels to apply jail settings");
+    }
+    if prisoner_role.position >= bot_highest_position {
+        bail!("Move the bot's highest role above the Prisoner role");
+    }
+
+    let channels = ratelimit::guard(Lane::Read, http.guild_channels(guild_id))
+        .await?
+        .models()
+        .await?;
+    let selected_channel = channels
+        .iter()
+        .find(|channel| channel.id == jail_channel_id)
+        .context("The jail channel does not belong to this server")?;
+    if selected_channel.kind != ChannelType::GuildText {
+        bail!("The jail channel must be a normal text channel");
+    }
+
+    let mut updated = 0;
+    for channel in &channels {
+        let (allow, deny) = prisoner_overwrite(channel.id, jail_channel_id);
+        let current = channel
+            .permission_overwrites
+            .as_ref()
+            .and_then(|overwrites| {
+                overwrites.iter().find(|overwrite| {
+                    overwrite.id == prisoner_role_id.cast()
+                        && overwrite.kind == ChannelPermissionOverwriteType::Role
+                })
+            });
+        if current.is_some_and(|overwrite| overwrite.allow == allow && overwrite.deny == deny) {
+            continue;
+        }
+        let overwrite = PermissionOverwrite {
+            allow: Some(allow),
+            deny: Some(deny),
+            id: prisoner_role_id.cast(),
+            kind: PermissionOverwriteType::Role,
+        };
+        ratelimit::guard(
+            Lane::Overwrite,
+            http.update_channel_permission(channel.id, &overwrite),
+        )
+        .await
+        .with_context(|| {
+            format!(
+                "Could not apply the Prisoner role permissions to channel {}",
+                channel.id
+            )
+        })?;
+        updated += 1;
+    }
+    Ok(updated)
 }
 
 /// Reconciles one server against all active jail records.

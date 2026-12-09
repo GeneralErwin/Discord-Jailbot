@@ -5,8 +5,8 @@ use std::time::{Duration, Instant};
 
 use crate::commands::moderation::{
     ChangelogCommand, DisableModuleCommand, EnableModuleCommand, HelpCommand, JailCommand,
-    JailConfigCommand, JailInfoCommand, PrisonerCommand, PrisonersCommand, QuarantineCommand,
-    SanitizeCommand, SetCommand, SetLogsCommand, SetModeratorCommands, UnjailCommand,
+    JailConfigCommand, JailInfoCommand, PrisonerCommand, QuarantineCommand, SanitizeCommand,
+    SetCommand, SetLogsCommand, SetModeratorCommands, UnjailCommand,
 };
 use crate::services::ratelimit::{self, Lane};
 
@@ -73,6 +73,7 @@ pub async fn run(
     started: std::time::Instant,
 ) -> anyhow::Result<()> {
     let http = HttpClient::new(token.clone());
+    let website_sync = crate::services::website_sync::spawn(pool.clone(), token.clone());
 
     let application_id = http.current_user_application().await?.model().await?.id;
 
@@ -83,7 +84,6 @@ pub async fn run(
         JailCommand::create_command().into(),
         UnjailCommand::create_command().into(),
         SetLogsCommand::create_command().into(),
-        PrisonersCommand::create_command().into(),
         JailInfoCommand::create_command().into(),
         JailConfigCommand::create_command().into(),
         PrisonerCommand::create_command().into(),
@@ -163,7 +163,7 @@ pub async fn run(
                 };
 
                 match event {
-                    Ok(Event::Ready(_)) => {
+                    Ok(Event::Ready(ready)) => {
                         tracing::info!(
                             elapsed_ms = started.elapsed().as_millis() as u64,
                             "Connected to Discord successfully"
@@ -184,6 +184,23 @@ pub async fn run(
                             tracing::error!(?error, "Startup automatic release cycle failed");
                         }
 
+                        if let Some(sync) = &website_sync {
+                            let guild_ids = ready
+                                .guilds
+                                .iter()
+                                .map(|guild| guild.id.to_string())
+                                .collect::<Vec<_>>();
+                            match crate::database::control_plane_repository::replace_website_guild_ids(
+                                &pool,
+                                &guild_ids,
+                            )
+                            .await
+                            {
+                                Ok(()) => sync.refresh_inventory(),
+                                Err(error) => tracing::error!(?error, "Could not refresh the installed server list from Discord Ready"),
+                            }
+                        }
+
                         tracing::info!(
                             boot_ms = started.elapsed().as_millis() as u64,
                             "Boot complete"
@@ -195,6 +212,40 @@ pub async fn run(
                             handle_interaction(&http, application_id, event.0, &pool).await
                         {
                             tracing::error!(?error, "Failed to handle interaction");
+                        }
+                    }
+
+                    Ok(Event::GuildCreate(event)) => {
+                        if let Some(sync) = &website_sync {
+                            let guild_id = event.id().to_string();
+                            if let Err(error) = crate::database::control_plane_repository::ensure_website_guild(&pool, &guild_id).await {
+                                tracing::warn!(?error, guild_id, "Could not add joined server to the website inventory");
+                            } else {
+                                sync.refresh_inventory();
+                            }
+                        }
+                    }
+
+                    Ok(Event::GuildUpdate(event)) => {
+                        if let Some(sync) = &website_sync {
+                            let guild_id = event.0.id.to_string();
+                            if let Err(error) = crate::database::control_plane_repository::ensure_website_guild(&pool, &guild_id).await {
+                                tracing::warn!(?error, guild_id, "Could not refresh updated server in the website inventory");
+                            } else {
+                                sync.refresh_inventory();
+                            }
+                        }
+                    }
+
+                    Ok(Event::GuildDelete(event)) => {
+                        if event.unavailable != Some(true) {
+                            if let Some(sync) = &website_sync {
+                                let guild_id = event.id.to_string();
+                                match crate::database::control_plane_repository::remove_website_guild(&pool, &guild_id).await {
+                                    Ok(()) => sync.refresh_inventory(),
+                                    Err(error) => tracing::warn!(?error, guild_id, "Could not remove departed server from the website inventory"),
+                                }
+                            }
                         }
                     }
 
@@ -285,6 +336,9 @@ pub async fn run(
                     Ok(Event::ChannelCreate(event)) => {
                         if let Some(guild_id) = event.0.guild_id {
                             pending_repairs.insert(guild_id.get());
+                            if let Some(sync) = &website_sync {
+                                sync.refresh_inventory();
+                            }
 
                             tracing::debug!(
                                 guild_id = %guild_id,
@@ -297,6 +351,9 @@ pub async fn run(
                     Ok(Event::ChannelUpdate(event)) => {
                         if let Some(guild_id) = event.0.guild_id {
                             pending_repairs.insert(guild_id.get());
+                            if let Some(sync) = &website_sync {
+                                sync.refresh_inventory();
+                            }
 
                             tracing::debug!(
                                 guild_id = %guild_id,
@@ -307,6 +364,12 @@ pub async fn run(
                     }
 
                     Ok(Event::ChannelDelete(event)) => {
+                        if let Some(guild_id) = event.0.guild_id {
+                            if let Some(sync) = &website_sync {
+                                sync.refresh_inventory();
+                            }
+                            tracing::debug!(guild_id = %guild_id, channel_id = %event.0.id, "Queued website channel inventory refresh after deletion");
+                        }
                         let channel_id = event.0.id.to_string();
 
                         match crate::database::repository::forget_channel_snapshots(
@@ -326,6 +389,27 @@ pub async fn run(
                                 "Could not discard permission snapshots for a deleted channel"
                             ),
                         }
+                    }
+
+                    Ok(Event::RoleCreate(event)) => {
+                        if let Some(sync) = &website_sync {
+                            sync.refresh_inventory();
+                        }
+                        tracing::debug!(guild_id = %event.guild_id, role_id = %event.role.id, "Queued website role inventory refresh");
+                    }
+
+                    Ok(Event::RoleUpdate(event)) => {
+                        if let Some(sync) = &website_sync {
+                            sync.refresh_inventory();
+                        }
+                        tracing::debug!(guild_id = %event.guild_id, role_id = %event.role.id, "Queued website role inventory refresh");
+                    }
+
+                    Ok(Event::RoleDelete(event)) => {
+                        if let Some(sync) = &website_sync {
+                            sync.refresh_inventory();
+                        }
+                        tracing::debug!(guild_id = %event.guild_id, role_id = %event.role_id, "Queued website role inventory refresh");
                     }
 
                     Ok(_) => {}
@@ -1124,7 +1208,7 @@ async fn handle_interaction(
             edit_deferred_response(http, application_id, &interaction, &message).await?;
         }
 
-        "prisoner" | "prisoners" => {
+        "prisoner" => {
             let guild_id = interaction
                 .guild_id
                 .context("This command can only be used in a server")?;

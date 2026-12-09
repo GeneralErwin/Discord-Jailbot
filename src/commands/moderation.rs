@@ -33,10 +33,6 @@ pub struct SetLogsCommand {
 }
 
 #[derive(CommandModel, CreateCommand)]
-#[command(name = "prisoners", desc = "List currently jailed members")]
-pub struct PrisonersCommand;
-
-#[derive(CommandModel, CreateCommand)]
 #[command(name = "prisoner", desc = "Inspect or release jailed members")]
 pub enum PrisonerCommand {
     #[command(name = "list")]
