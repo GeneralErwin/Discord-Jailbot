@@ -1,0 +1,9 @@
+[Unit]
+Description=Discord jail bot GitHub auto-updater
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/root/Coughing Baby VS hydrogen bomb
+ExecStart=/usr/bin/bash scripts/autoupdate.sh
