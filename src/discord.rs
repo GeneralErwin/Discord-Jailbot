@@ -35,6 +35,10 @@ use twilight_model::{
 struct PingCommand;
 
 #[derive(CreateCommand)]
+#[command(name = "status", desc = "Show if the bot is live and the last auto-update result")]
+struct StatusCommand;
+
+#[derive(CreateCommand)]
 #[command(
     name = "jailsetup",
     desc = "Create or find the Prisoner role",
@@ -79,6 +83,7 @@ pub async fn run(
 
     let commands = [
         PingCommand::create_command().into(),
+        StatusCommand::create_command().into(),
         JailSetupCommand::create_command().into(),
         SetJailCommand::create_command().into(),
         JailCommand::create_command().into(),
@@ -209,7 +214,7 @@ pub async fn run(
 
                     Ok(Event::InteractionCreate(event)) => {
                         if let Err(error) =
-                            handle_interaction(&http, application_id, event.0, &pool).await
+                            handle_interaction(&http, application_id, event.0, &pool, started).await
                         {
                             tracing::error!(?error, "Failed to handle interaction");
                         }
@@ -635,6 +640,58 @@ async fn process_due_jails(http: &HttpClient, pool: &SqlitePool) -> anyhow::Resu
     Ok(())
 }
 
+
+fn format_uptime(secs: u64) -> String {
+    if secs < 60 { return format!("{secs}s"); }
+    if secs < 3600 { return format!("{}m {}s", secs / 60, secs % 60); }
+    if secs < 86400 { return format!("{}h {}m", secs / 3600, (secs % 3600) / 60); }
+    format!("{}d {}h", secs / 86400, (secs % 86400) / 3600)
+}
+
+async fn status_embed(started: Instant, prisoners: i64) -> twilight_model::channel::message::Embed {
+    let uptime = format_uptime(started.elapsed().as_secs());
+    let sha = option_env!("BOT_GIT_SHA").unwrap_or("unknown");
+    let (last, ok) = match tokio::fs::read_to_string("data/autoupdate.log").await {
+        Ok(text) => {
+            let tail: Vec<&str> = text.lines().rev().take(40).collect();
+            let mut when = String::from("unknown time");
+            let mut result: Option<bool> = None;
+            for line in tail.iter() {
+                let line = line.trim();
+                if line.starts_with("===") {
+                    if let Some(rest) = line.trim_start_matches('=').trim().strip_suffix("check ===") {
+                        when = rest.trim().to_owned();
+                    } else if line.contains("check ===") {
+                        when = line.trim_matches(|c| c == ' ' || c == '=').replace(" check", "").trim().to_owned();
+                    }
+                }
+            }
+            for line in &tail {
+                if line.contains("Already up to date") || line.contains("Done. Bot is now at") {
+                    result = Some(true);
+                    break;
+                }
+                if line.contains("UPDATE FAILED") || line.contains("Local changes on the server") {
+                    result = Some(false);
+                    break;
+                }
+            }
+            if result.is_none() {
+                let joined = tail.join("
+");
+                if joined.contains("Already up to date") || joined.contains("Done. Bot is now") {
+                    result = Some(true);
+                } else if joined.contains("UPDATE FAILED") {
+                    result = Some(false);
+                }
+            }
+            (when, result)
+        }
+        Err(_) => ("no check recorded yet".to_owned(), None),
+    };
+    crate::embeds::status(&uptime, sha, prisoners, &last, ok)
+}
+
 fn is_discord_not_found(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| {
         cause
@@ -653,6 +710,7 @@ async fn handle_interaction(
     application_id: Id<ApplicationMarker>,
     interaction: Interaction,
     pool: &SqlitePool,
+    started: Instant,
 ) -> anyhow::Result<()> {
     let Some(data) = interaction.data.as_ref() else {
         return Ok(());
@@ -690,6 +748,26 @@ async fn handle_interaction(
                 application_id,
                 &interaction,
                 crate::embeds::help(),
+                crate::embeds::standard_components(),
+            )
+            .await?;
+        }
+
+        "status" => {
+            let prisoners = match interaction.guild_id {
+                Some(guild_id) => crate::database::repository::count_active_jails(
+                    pool,
+                    &guild_id.to_string(),
+                )
+                .await
+                .unwrap_or(0),
+                None => 0,
+            };
+            respond_embed(
+                http,
+                application_id,
+                &interaction,
+                status_embed(started, prisoners).await,
                 crate::embeds::standard_components(),
             )
             .await?;

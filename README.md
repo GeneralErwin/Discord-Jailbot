@@ -28,6 +28,7 @@ A Discord moderation bot written in **Rust**, using Twilight and SQLite. Designe
 | `/help` | Everyone | Show the command list. |
 | `/changelog` | Everyone | Show recent changes. |
 | `/ping` | Everyone | Check whether the bot is responding. |
+| `/status` | Everyone | Show live state, run time, version, prisoners here, and last auto-update result. |
 
 Command replies and moderation logs use branded embeds with navigation buttons. Jail confirmations and jail audit entries include a **Release member** button; only the configured moderator role (or the owner) can use it, subject to the same role hierarchy check as `/unjail`.
 
