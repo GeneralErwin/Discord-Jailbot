@@ -161,7 +161,7 @@ pub fn help() -> Embed {
             EmbedField { inline: false, name: "Configuration".to_owned(), value: "`/jailsetup` - Create the Prisoner role.\n`/setjail channel` - Set the jail channel and permissions.\n`/set moderator role` - Set who can jail lower-ranked members.\n`/setlogs channel` - Set the audit log channel.\n`/jailconfig` - View jail configuration.\n`/sanitize` - Repair Prisoner permissions in every channel.".to_owned() },
             EmbedField { inline: false, name: "Quarantine".to_owned(), value: "`/quarantine` - Turn quarantine on or off and open its status page.\n`/enable module` and `/disable module` - Change a protection module.\nThe Configure button opens one-click module controls.".to_owned() },
             EmbedField { inline: false, name: "Everyday tools".to_owned(), value: "`/avatar [user]` - Show an avatar.\n`/userinfo [user]` - Show a user's basic profile.\n`/serverinfo` - Show this server's member and role counts.\n`/roll [sides]` - Roll a die (defaults to d6).\n`/coinflip` - Flip a coin.\n`/choose options` - Pick from options separated by `|`.\n`/uptime` - Show how long the bot has been online.".to_owned() },
-            EmbedField { inline: true, name: "Info".to_owned(), value: "`/help` - Show this guide.\n`/changelog` - View GitHub commits and versions.\n`/ping` - Check bot status.".to_owned() },
+            EmbedField { inline: true, name: "Info".to_owned(), value: "`/help` - Show this guide.\n`/changelog` - View GitHub commits and versions.\n`/ping` - Quick check.\n`/status` - Live, version, and last update.".to_owned() },
         ],
         COLOR_INFO,
         "Rust Jail System",
@@ -370,6 +370,38 @@ pub fn changelog_empty() -> Embed {
         Vec::new(),
         COLOR_INFO,
         "Version history from GitHub",
+    )
+}
+
+pub fn status(
+    uptime: &str,
+    git_sha: &str,
+    prisoners: i64,
+    last_update: &str,
+    update_ok: Option<bool>,
+) -> Embed {
+    let (state, color) = match update_ok {
+        Some(true) => ("Live and up to date", COLOR_SUCCESS),
+        Some(false) => ("Live, but last update failed", COLOR_WARNING),
+        None => ("Live", COLOR_SUCCESS),
+    };
+    let auto_line = match update_ok {
+        Some(true) => format!("OK - {last_update}"),
+        Some(false) => format!("FAILED - {last_update}"),
+        None => "No check recorded yet".to_owned(),
+    };
+    branded_embed(
+        format!("\u{1F7E2} Bot status - {state}"),
+        Some("If you can read this, the bot is live. This page shows the running build and the last auto-update result.".to_owned()),
+        vec![
+            EmbedField { inline: true, name: "Live".to_owned(), value: "Yes".to_owned() },
+            EmbedField { inline: true, name: "Run time".to_owned(), value: uptime.to_owned() },
+            EmbedField { inline: true, name: "Version".to_owned(), value: format!("`{}", &git_sha[..git_sha.len().min(7)]) },
+            EmbedField { inline: true, name: "Prisoners here".to_owned(), value: prisoners.to_string() },
+            EmbedField { inline: false, name: "Last auto-update".to_owned(), value: auto_line },
+        ],
+        color,
+        "Rust Jail System",
     )
 }
 

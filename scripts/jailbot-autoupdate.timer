@@ -1,0 +1,10 @@
+[Unit]
+Description=Check GitHub for jail bot updates every 5 minutes
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=5min
+Unit=jailbot-autoupdate.service
+
+[Install]
+WantedBy=timers.target
