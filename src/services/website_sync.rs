@@ -6,7 +6,7 @@ use std::{
 use anyhow::{Context, bail};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use hmac::{Hmac, Mac};
-use http_body_util::{BodyExt, Full};
+use http_body_util::{BodyExt, Full, Limited};
 use hyper::{Method, Request, StatusCode, body::Bytes};
 use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
 use hyper_util::{
@@ -23,7 +23,9 @@ use twilight_model::{
     guild::Permissions,
     id::{Id, marker::GuildMarker},
 };
+use url::{Host, Url};
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 use crate::{
     database::control_plane_repository as repository,
@@ -39,6 +41,7 @@ const INVENTORY_INTERVAL: Duration = Duration::from_secs(15 * 60);
 const CONFIG_POLL_INTERVAL: Duration = Duration::from_secs(5);
 const OUTBOX_INTERVAL: Duration = Duration::from_secs(5);
 const RETRY_ATTEMPTS: usize = 6;
+const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Clone)]
 pub struct SyncHandle {
@@ -56,7 +59,7 @@ struct ControlPlane {
     client: HttpClient,
     base_url: String,
     key_id: String,
-    secret: Arc<Vec<u8>>,
+    secret: Arc<Zeroizing<Vec<u8>>>,
 }
 
 struct ApiResponse {
@@ -188,6 +191,7 @@ pub fn spawn(pool: SqlitePool, discord_token: String) -> Option<SyncHandle> {
     let secret = match std::env::var("CONTROL_PLANE_SECRET")
         .ok()
         .and_then(|value| STANDARD.decode(value.trim()).ok())
+        .map(Zeroizing::new)
     {
         Some(secret) if secret.len() >= 32 => secret,
         _ => {
@@ -231,31 +235,26 @@ pub fn spawn(pool: SqlitePool, discord_token: String) -> Option<SyncHandle> {
 }
 
 fn valid_base_url(value: &str) -> bool {
-    let Some((scheme, authority)) = value.split_once("://") else {
+    let Ok(url) = Url::parse(value) else {
         return false;
     };
-    if authority.is_empty()
-        || authority.contains('/')
-        || authority.contains('?')
-        || authority.contains('#')
-        || authority.contains('@')
-        || authority.chars().any(char::is_whitespace)
+    if url.host().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || !matches!(url.path(), "" | "/")
+        || url.query().is_some()
+        || url.fragment().is_some()
     {
         return false;
     }
 
-    if scheme == "https" {
-        return true;
+    match (url.scheme(), url.host()) {
+        ("https", Some(_)) => true,
+        ("http", Some(Host::Domain(host))) => host.eq_ignore_ascii_case("localhost"),
+        ("http", Some(Host::Ipv4(address))) => address.is_loopback(),
+        ("http", Some(Host::Ipv6(address))) => address.is_loopback(),
+        _ => false,
     }
-
-    scheme == "http"
-        && ["localhost", "127.0.0.1", "[::1]"].iter().any(|host| {
-            authority == *host
-                || authority
-                    .strip_prefix(host)
-                    .and_then(|suffix| suffix.strip_prefix(':'))
-                    .is_some_and(|port| !port.is_empty() && port.parse::<u16>().is_ok())
-        })
 }
 
 async fn run_worker(
@@ -963,7 +962,8 @@ impl ControlPlane {
             nonce,
             body_hash
         );
-        let mut signer = HmacSha256::new_from_slice(&self.secret).context("Invalid HMAC secret")?;
+        let mut signer =
+            HmacSha256::new_from_slice(self.secret.as_slice()).context("Invalid HMAC secret")?;
         signer.update(canonical.as_bytes());
         let signature = signer
             .finalize()
@@ -993,7 +993,13 @@ impl ControlPlane {
             .and_then(|value| value.parse::<f64>().ok())
             .filter(|seconds| seconds.is_finite() && *seconds >= 0.0)
             .map(|seconds| Duration::from_secs_f64(seconds.min(30.0)));
-        let body = response.into_body().collect().await?.to_bytes();
+        let body = Limited::new(response.into_body(), MAX_RESPONSE_BYTES)
+            .collect()
+            .await
+            .map_err(|error| {
+                anyhow::anyhow!("Could not read control-plane response within 8 MiB limit: {error}")
+            })?
+            .to_bytes();
         Ok(ApiResponse {
             status,
             body,
@@ -1068,6 +1074,12 @@ mod tests {
         assert!(!valid_base_url("http://localhost.evil.example"));
         assert!(!valid_base_url("http://127.0.0.1.attacker.test"));
         assert!(!valid_base_url("https://control.example.com/path"));
+        assert!(!valid_base_url("https://user:password@control.example.com"));
+        assert!(!valid_base_url(
+            "https://control.example.com?next=attacker.test"
+        ));
+        assert!(!valid_base_url("https://control.example.com:65536"));
+        assert!(!valid_base_url("http://192.168.1.10"));
         assert!(!valid_base_url("ftp://control.example.com"));
     }
 }

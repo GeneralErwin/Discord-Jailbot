@@ -13,6 +13,13 @@ A Discord moderation bot written in **Rust**, using Twilight and SQLite. Designe
 | Command | Permission | Purpose |
 |---|---|---|
 | `/ping` | — | Check whether the bot is responding. |
+| `/avatar [user]` | — | Show your avatar or another user's avatar. |
+| `/userinfo [user]` | — | Show a user's basic profile and account type. |
+| `/serverinfo` | — | Show this server's member and role counts. |
+| `/roll [sides]` | — | Roll a die from 2 to 1,000,000 sides (defaults to d6). |
+| `/coinflip` | — | Flip a coin. |
+| `/choose options` | — | Pick randomly from 2-25 options separated by `|`. |
+| `/uptime` | — | Show how long the bot has been running. |
 | `/jailsetup` | Administrator or owner | Create or find the `Prisoner` role. |
 | `/setjail` | Administrator or owner | Choose the channel prisoners may use, and apply overwrites to every channel. |
 | `/jail` | Configured Moderator role, or owner | Jail a lower-ranked member, with an optional duration (`30m`, `2h`, `3d`, `1w`) and reason. |
@@ -27,7 +34,6 @@ A Discord moderation bot written in **Rust**, using Twilight and SQLite. Designe
 | `/enable module` and `/disable module` | Administrator or owner | Toggle one quarantine module. |
 | `/help` | Everyone | Show the command list. |
 | `/changelog` | Everyone | Show recent changes. |
-| `/ping` | Everyone | Check whether the bot is responding. |
 
 Command replies and moderation logs use branded embeds with navigation buttons. Jail confirmations and jail audit entries include a **Release member** button; only the configured moderator role (or the owner) can use it, subject to the same role hierarchy check as `/unjail`.
 
@@ -68,9 +74,14 @@ The bot protects itself and your server instead of relying on Discord to throttl
 
 - **Outbound request governor** (`src/services/ratelimit.rs`). Every bulk request reserves a send slot first. Five lanes have their own spacing (reads, interaction responses, member edits, channel overwrites, messages), and a shared 25 ms floor keeps the bot well under Discord's global limit.
 - **429 backoff.** A real rate-limit response pauses *all* outbound requests with an exponential cooldown (2 s doubling to 30 s), instead of hammering and getting the bot flagged.
+- **Command flood controls.** Each user gets a one-second slash-command cooldown; each server is capped at 240 commands per rolling minute.
 - **Coalesced repairs.** Gateway events no longer each trigger a full guild sweep: they mark the server as dirty, and one worker repairs it at most once every 20 seconds.
 - **Bounded passes.** A single reconciliation pass stops after 120 writes or 10 seconds and resumes on the next pass, so the event loop keeps answering commands.
 - **No wasted writes.** Overwrites are compared before being sent, and a snapshot is written only once per record and channel.
+- **Concurrent roster lookups.** Member profiles on a prisoner page are fetched concurrently (within the existing global request governor), avoiding four network round trips in series.
+- **Safer message defaults.** Outgoing Discord messages disallow user, role, and everyone pings unless explicitly allow-listed.
+- **Control-plane hardening.** The configured endpoint is parsed and restricted to HTTPS (or loopback HTTP for local development), responses are capped at 8 MiB, and the HMAC secret is zeroized when released.
+- **Hardened release builds.** Thin LTO, one codegen unit, and symbol stripping reduce release binary size and can improve runtime code generation. Application code also forbids unsafe Rust.
 
 ### Moderator protection
 
@@ -86,8 +97,11 @@ The bot protects itself and your server instead of relying on Discord to throttl
 | Discord API | Twilight 0.18 (gateway, HTTP, model, interactions) |
 | Database | SQLite via SQLx 0.8 |
 | Async runtime | Tokio |
+| Concurrent futures | futures-util |
+| URL validation | `url` |
 | Logging | `tracing` + `tracing-subscriber` |
 | TLS | rustls (ring) |
+| Secret zeroization | `zeroize` |
 
 ## Requirements
 
@@ -250,6 +264,7 @@ If you prefer WinSCP, use **Commands → Synchronize** (or `winscp.com /command 
 discord-bot/
 ├── src/
 │   ├── commands/
+│   │   ├── everyday.rs      Utility, profile and random commands
 │   │   ├── moderation.rs     Slash command definitions
 │   │   └── mod.rs
 │   ├── database/
@@ -259,6 +274,7 @@ discord-bot/
 │   │   ├── repository.rs
 │   │   └── mod.rs
 │   ├── services/
+│   │   ├── command_limits.rs      Per-user and per-guild command limits
 │   │   ├── discord_moderation.rs   Jail/release/reconcile via the Discord API
 │   │   ├── duration.rs             Duration parsing
 │   │   ├── jail.rs                 Jail lifecycle + audit logging

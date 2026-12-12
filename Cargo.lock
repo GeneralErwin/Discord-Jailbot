@@ -255,6 +255,7 @@ dependencies = [
  "anyhow",
  "base64",
  "dotenvy",
+ "futures-util",
  "hmac",
  "http-body-util",
  "hyper",
@@ -273,7 +274,9 @@ dependencies = [
  "twilight-http",
  "twilight-interactions",
  "twilight-model",
+ "url",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]

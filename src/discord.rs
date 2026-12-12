@@ -3,6 +3,10 @@ use sqlx::SqlitePool;
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
+use crate::commands::everyday::{
+    AvatarCommand, ChooseCommand, CoinFlipCommand, RollCommand, ServerInfoCommand, UptimeCommand,
+    UserInfoCommand,
+};
 use crate::commands::moderation::{
     ChangelogCommand, DisableModuleCommand, EnableModuleCommand, HelpCommand, JailCommand,
     JailConfigCommand, JailInfoCommand, PrisonerCommand, QuarantineCommand, SanitizeCommand,
@@ -17,7 +21,7 @@ use twilight_interactions::command::{CommandInputData, CommandModel, CreateComma
 use twilight_model::{
     application::interaction::{Interaction, InteractionData},
     channel::ChannelType,
-    channel::message::{Component, MessageFlags},
+    channel::message::{AllowedMentions, Component, MessageFlags},
     channel::permission_overwrite::PermissionOverwriteType as ChannelOverwriteType,
     guild::Permissions,
     http::{
@@ -72,13 +76,23 @@ pub async fn run(
     pool: SqlitePool,
     started: std::time::Instant,
 ) -> anyhow::Result<()> {
-    let http = HttpClient::new(token.clone());
+    let http = HttpClient::builder()
+        .token(token.clone())
+        .default_allowed_mentions(AllowedMentions::default())
+        .build();
     let website_sync = crate::services::website_sync::spawn(pool.clone(), token.clone());
 
     let application_id = http.current_user_application().await?.model().await?.id;
 
     let commands = [
         PingCommand::create_command().into(),
+        AvatarCommand::create_command().into(),
+        UserInfoCommand::create_command().into(),
+        ServerInfoCommand::create_command().into(),
+        RollCommand::create_command().into(),
+        CoinFlipCommand::create_command().into(),
+        ChooseCommand::create_command().into(),
+        UptimeCommand::create_command().into(),
         JailSetupCommand::create_command().into(),
         SetJailCommand::create_command().into(),
         JailCommand::create_command().into(),
@@ -209,7 +223,7 @@ pub async fn run(
 
                     Ok(Event::InteractionCreate(event)) => {
                         if let Err(error) =
-                            handle_interaction(&http, application_id, event.0, &pool).await
+                            handle_interaction(&http, application_id, event.0, &pool, started).await
                         {
                             tracing::error!(?error, "Failed to handle interaction");
                         }
@@ -648,11 +662,28 @@ fn is_discord_not_found(error: &anyhow::Error) -> bool {
     })
 }
 
+fn user_avatar_url(
+    user_id: Id<UserMarker>,
+    avatar: Option<twilight_model::util::ImageHash>,
+) -> String {
+    match avatar {
+        Some(hash) => {
+            let extension = if hash.is_animated() { "gif" } else { "png" };
+            format!("https://cdn.discordapp.com/avatars/{user_id}/{hash}.{extension}?size=1024")
+        }
+        None => {
+            let index = (user_id.get() >> 22) % 6;
+            format!("https://cdn.discordapp.com/embed/avatars/{index}.png")
+        }
+    }
+}
+
 async fn handle_interaction(
     http: &HttpClient,
     application_id: Id<ApplicationMarker>,
     interaction: Interaction,
     pool: &SqlitePool,
+    started: std::time::Instant,
 ) -> anyhow::Result<()> {
     let Some(data) = interaction.data.as_ref() else {
         return Ok(());
@@ -673,6 +704,27 @@ async fn handle_interaction(
         _ => return Ok(()),
     };
 
+    if let Some(user_id) = interaction.author_id() {
+        if let Some(retry_after) = crate::services::command_limits::check(
+            interaction.guild_id.map(|guild_id| guild_id.get()),
+            user_id.get(),
+        )
+        .await
+        {
+            respond_ephemeral(
+                http,
+                application_id,
+                &interaction,
+                &format!(
+                    "You're using commands too quickly. Try again in {:.1} seconds.",
+                    retry_after.as_secs_f32()
+                ),
+            )
+            .await?;
+            return Ok(());
+        }
+    }
+
     match command.name.as_str() {
         "ping" => {
             respond(
@@ -680,6 +732,189 @@ async fn handle_interaction(
                 application_id,
                 &interaction,
                 "Pong! The jail bot is online.",
+            )
+            .await?;
+        }
+
+        "avatar" => {
+            let input = CommandInputData::from((**command).clone());
+            let target_id = input
+                .parse_field::<Id<UserMarker>>("user")?
+                .or_else(|| interaction.author_id())
+                .context("Could not identify the user")?;
+            defer_interaction(http, application_id, &interaction).await?;
+
+            let result: anyhow::Result<String> = async {
+                let user = ratelimit::guard(Lane::Read, http.user(target_id))
+                    .await?
+                    .model()
+                    .await?;
+                let avatar_url = user_avatar_url(user.id, user.avatar);
+                Ok(format!(
+                    "Avatar for **{}** (<@{}>):\n{avatar_url}",
+                    user.global_name.as_deref().unwrap_or(&user.name),
+                    user.id
+                ))
+            }
+            .await;
+            let message = match result {
+                Ok(message) => message,
+                Err(error) => format!("Could not retrieve that avatar: {error:#}"),
+            };
+            edit_deferred_response(http, application_id, &interaction, &message).await?;
+        }
+
+        "userinfo" => {
+            let input = CommandInputData::from((**command).clone());
+            let target_id = input
+                .parse_field::<Id<UserMarker>>("user")?
+                .or_else(|| interaction.author_id())
+                .context("Could not identify the user")?;
+            defer_interaction(http, application_id, &interaction).await?;
+
+            let result: anyhow::Result<String> = async {
+                let user = ratelimit::guard(Lane::Read, http.user(target_id))
+                    .await?
+                    .model()
+                    .await?;
+                let display_name = user.global_name.as_deref().unwrap_or(&user.name);
+                Ok(format!(
+                    "**{display_name}** (@{})\nUser ID: `{}`\nAccount type: {}\nAvatar: {}",
+                    user.name,
+                    user.id,
+                    if user.bot { "Bot" } else { "User" },
+                    user_avatar_url(user.id, user.avatar)
+                ))
+            }
+            .await;
+            let message = match result {
+                Ok(message) => message,
+                Err(error) => format!("Could not retrieve user information: {error:#}"),
+            };
+            edit_deferred_response(http, application_id, &interaction, &message).await?;
+        }
+
+        "serverinfo" => {
+            let Some(guild_id) = interaction.guild_id else {
+                respond(
+                    http,
+                    application_id,
+                    &interaction,
+                    "This command can only be used inside a server.",
+                )
+                .await?;
+                return Ok(());
+            };
+            defer_interaction(http, application_id, &interaction).await?;
+
+            let result: anyhow::Result<String> = async {
+                let guild = ratelimit::guard(Lane::Read, http.guild(guild_id))
+                    .await?
+                    .model()
+                    .await?;
+                Ok(format!(
+                    "**{}**\nServer ID: `{}`\nOwner: <@{}>\nMembers: {}\nRoles: {}",
+                    guild.name,
+                    guild.id,
+                    guild.owner_id,
+                    guild
+                        .member_count
+                        .map(|count| count.to_string())
+                        .unwrap_or_else(|| "Unavailable".to_owned()),
+                    guild.roles.len()
+                ))
+            }
+            .await;
+            let message = match result {
+                Ok(message) => message,
+                Err(error) => format!("Could not retrieve server information: {error:#}"),
+            };
+            edit_deferred_response(http, application_id, &interaction, &message).await?;
+        }
+
+        "roll" => {
+            let input = CommandInputData::from((**command).clone());
+            let sides = input.parse_field::<i64>("sides")?.unwrap_or(6);
+            if !(2..=1_000_000).contains(&sides) {
+                respond(
+                    http,
+                    application_id,
+                    &interaction,
+                    "Choose a number of sides between 2 and 1000000.",
+                )
+                .await?;
+                return Ok(());
+            }
+            let Some(result) =
+                crate::commands::everyday::roll(sides, uuid::Uuid::new_v4().as_u128())
+            else {
+                respond(
+                    http,
+                    application_id,
+                    &interaction,
+                    "Choose a number of sides between 2 and 1000000.",
+                )
+                .await?;
+                return Ok(());
+            };
+            respond(
+                http,
+                application_id,
+                &interaction,
+                &format!("🎲 You rolled **{result}** on a {sides}-sided die."),
+            )
+            .await?;
+        }
+
+        "coinflip" => {
+            let result = if uuid::Uuid::new_v4().as_u128() % 2 == 0 {
+                "Heads"
+            } else {
+                "Tails"
+            };
+            respond(
+                http,
+                application_id,
+                &interaction,
+                &format!("🪙 **{result}!**"),
+            )
+            .await?;
+        }
+
+        "choose" => {
+            let input = CommandInputData::from((**command).clone());
+            let raw_options = input
+                .parse_field::<String>("options")?
+                .context("The options field is missing")?;
+            let options = match crate::commands::everyday::parse_choices(&raw_options) {
+                Ok(options) => options,
+                Err(error) => {
+                    respond(http, application_id, &interaction, &error.to_string()).await?;
+                    return Ok(());
+                }
+            };
+            let index = (uuid::Uuid::new_v4().as_u128() % options.len() as u128) as usize;
+            let chosen = options[index];
+            respond(
+                http,
+                application_id,
+                &interaction,
+                &format!("🎯 I choose: **{chosen}**"),
+            )
+            .await?;
+        }
+
+        "uptime" => {
+            let elapsed = started.elapsed().as_secs();
+            let days = elapsed / 86_400;
+            let hours = (elapsed % 86_400) / 3_600;
+            let minutes = (elapsed % 3_600) / 60;
+            let seconds = elapsed % 60;
+            respond(
+                http,
+                application_id,
+                &interaction,
+                &format!("⏱️ Online for **{days}d {hours}h {minutes}m {seconds}s**."),
             )
             .await?;
         }
@@ -2355,6 +2590,15 @@ async fn defer_component_update(
 }
 
 async fn respond_component_ephemeral(
+    http: &HttpClient,
+    application_id: Id<ApplicationMarker>,
+    interaction: &Interaction,
+    message: &str,
+) -> anyhow::Result<()> {
+    respond_ephemeral(http, application_id, interaction, message).await
+}
+
+async fn respond_ephemeral(
     http: &HttpClient,
     application_id: Id<ApplicationMarker>,
     interaction: &Interaction,

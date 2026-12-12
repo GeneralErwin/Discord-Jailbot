@@ -1,4 +1,5 @@
 use anyhow::Context;
+use futures_util::future::join_all;
 use sqlx::SqlitePool;
 use twilight_http::Client as HttpClient;
 use twilight_model::{
@@ -58,11 +59,23 @@ pub async fn page(
         .saturating_mul(PAGE_SIZE);
     let records = repository::list_active_jails_page(pool, &guild_key, PAGE_SIZE, offset).await?;
 
+    let user_ids = records
+        .iter()
+        .map(|record| parse_user_id(&record.user_id))
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    let members = join_all(
+        user_ids
+            .iter()
+            .copied()
+            .map(|user_id| load_member(http, guild_id, user_id)),
+    )
+    .await;
+
     let mut names = Vec::with_capacity(records.len());
     let mut cards = Vec::with_capacity(records.len());
-    for (index, record) in records.iter().enumerate() {
-        let user_id = parse_user_id(&record.user_id)?;
-        let member = load_member(http, guild_id, user_id).await;
+    for (index, ((record, user_id), member)) in
+        records.iter().zip(user_ids).zip(members).enumerate()
+    {
         let display_name = member
             .as_ref()
             .map(|member| {
@@ -602,8 +615,8 @@ fn roster_components(
     let navigation = row(vec![
         button(
             &format!(
-                "prisoner:page:{guild_id}:{owner_id}:{}",
-                page.saturating_sub(1).max(1)
+                "prisoner:page:{guild_id}:{owner_id}:{}:previous",
+                page.saturating_sub(1).max(1),
             ),
             "Previous page",
             ButtonStyle::Secondary,
@@ -611,8 +624,8 @@ fn roster_components(
         ),
         button(
             &format!(
-                "prisoner:page:{guild_id}:{owner_id}:{}",
-                (page + 1).min(page_count)
+                "prisoner:page:{guild_id}:{owner_id}:{}:next",
+                (page + 1).min(page_count),
             ),
             "Next page",
             ButtonStyle::Secondary,
@@ -858,4 +871,37 @@ fn truncate(value: &str, max_chars: usize) -> String {
     let mut value: String = value.chars().take(max_chars.saturating_sub(1)).collect();
     value.push('…');
     value
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn roster_component_custom_ids_are_unique_on_first_and_last_pages() {
+        for (page, page_count) in [(1, 1), (1, 2), (2, 2)] {
+            let components = roster_components(Id::new(1), Id::new(2), page, page_count, &[], &[]);
+            let mut ids = HashSet::new();
+
+            for component in components {
+                let Component::ActionRow(row) = component else {
+                    panic!("roster components should be action rows");
+                };
+                for component in row.components {
+                    let custom_id = match component {
+                        Component::Button(button) => button.custom_id,
+                        Component::SelectMenu(menu) => Some(menu.custom_id),
+                        _ => None,
+                    };
+                    if let Some(custom_id) = custom_id {
+                        assert!(
+                            ids.insert(custom_id.clone()),
+                            "duplicate component custom ID: {custom_id}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 }

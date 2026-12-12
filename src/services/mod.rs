@@ -1,3 +1,4 @@
+pub mod command_limits;
 pub mod discord_moderation;
 pub mod duration;
 pub mod github_changelog;
