@@ -20,6 +20,12 @@ A Discord moderation bot written in **Rust**, using Twilight and SQLite. Designe
 | `/coinflip` | — | Flip a coin. |
 | `/choose options` | — | Pick randomly from 2-25 options separated by `|`. |
 | `/uptime` | — | Show how long the bot has been running. |
+| `/status` | — | Show bot uptime, build version, jail count, and last auto-update result. |
+| `/warn member reason` | Configured Moderator role, or owner | Record a warning as a searchable moderation case. |
+| `/timeout member duration reason` | Configured Moderator role, or owner | Time out a lower-ranked member for up to 28 days. The bot needs Moderate Members permission. |
+| `/case id` | Configured Moderator role, Manage Roles, or owner | View a case, its recent timeline, and internal notes. |
+| `/casenote id note` | Configured Moderator role, Manage Roles, or owner | Add a private note to a case. |
+| `/memberhistory member` | Configured Moderator role, Manage Roles, or owner | View the member's 10 most recent moderation cases. |
 | `/jailsetup` | Administrator or owner | Create or find the `Prisoner` role. |
 | `/setjail` | Administrator or owner | Choose the channel prisoners may use, and apply overwrites to every channel. |
 | `/jail` | Configured Moderator role, or owner | Jail a lower-ranked member, with an optional duration (`30m`, `2h`, `3d`, `1w`) and reason. |
@@ -40,6 +46,7 @@ Command replies and moderation logs use branded embeds with navigation buttons. 
 ### Jail state
 
 - One active sentence per member per server, enforced by a partial unique index.
+- Jail and release actions create moderation cases while preserving the original jail record and its recovery ordering.
 - `/prisoner list` opens a private, paginated XP-style roster with member avatars, arrest reason, arrest time and expiry, using the generated terminal image in `assets/prisoner_terminal.png`. Inspect opens the saved jail record and role/permission snapshots; Release opens a confirmation prompt.
 - Original roles (with positions and restore flags) and nickname are saved before anything changes.
 - Restrictions are applied through the **Prisoner role** alone, so jailing costs a handful of API calls instead of one per channel. Outside the jail channel the role denies viewing, sending, thread replies, thread creation and reactions; inside it the role may only read and send plain text. Legacy records that still hold member overwrites are restored on release.
@@ -89,6 +96,10 @@ The bot protects itself and your server instead of relying on Discord to throttl
 - `/jail` and `/unjail` require the configured Moderator role and a strictly higher highest-role position than the target. The owner can always moderate.
 - The bot refuses to run if the `Prisoner` role has Administrator, if `@everyone` has Administrator, or if its own highest role is not above the roles it must remove.
 
+### Moderation cases
+
+Warnings, timeouts, jail sentences, and releases are recorded with unique case IDs and append-only timeline events. `/memberhistory` lists recent cases, `/case` shows a case's recent events and notes, and `/casenote` adds an internal note that is not sent to the member. Case lookup is restricted to the configured Moderator role, Manage Roles, or the server owner. Case IDs are scoped to a server when viewed or updated.
+
 ## Technology
 
 | Component | Technology |
@@ -102,6 +113,19 @@ The bot protects itself and your server instead of relying on Discord to throttl
 | Logging | `tracing` + `tracing-subscriber` |
 | TLS | rustls (ring) |
 | Secret zeroization | `zeroize` |
+
+## Architecture and database changes
+
+- `main.rs` loads environment configuration, initializes logging and SQLite, then starts the Discord gateway.
+- `commands/` defines slash-command schemas. `discord.rs` currently owns command registration, gateway events, interaction routing, and Discord-side permission checks; new subsystems should be added in focused modules rather than expanding that dispatcher further.
+- `services/` contains jail lifecycle and reconciliation, quarantine, request and command limits, changelog sync, and the optional authenticated website control plane.
+- `database/` contains SQLx models and repositories. Queries bind user-provided values rather than interpolating them into SQL.
+- `prisoner_ui.rs` and `embeds.rs` build Discord views and responses; `migrations/` contains the SQLx schema history.
+- The database is created with SQLite foreign keys and WAL enabled. SQLx applies pending migrations at startup.
+
+Add schema changes as a new sequential `NNNN_description.sql` migration. Do not edit a migration that may have already been applied to a deployed database; prefer additive changes with safe defaults, constraints, and indexes. Keep multi-table writes in transactions and add focused tests for new parsing, state transitions, and permission decisions.
+
+Unit tests currently live beside the modules they cover. They exercise pure parsing and state logic; database and Discord behavior still require additional integration-test coverage before larger moderation subsystems are added.
 
 ## Requirements
 

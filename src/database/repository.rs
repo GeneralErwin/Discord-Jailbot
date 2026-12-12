@@ -2,6 +2,7 @@ use anyhow::Context;
 use sqlx::{FromRow, SqlitePool};
 
 use super::models::{JailRecord, SavedRole};
+use super::moderation_case_repository::{self, NewCase};
 
 #[derive(Debug, Clone)]
 pub struct SavedRoleInput {
@@ -59,6 +60,23 @@ pub async fn create_jail(pool: &SqlitePool, input: NewJail) -> anyhow::Result<i6
     .context("Failed to create jail record")?;
 
     let record_id = result.last_insert_rowid();
+
+    moderation_case_repository::create_in_transaction(
+        &mut tx,
+        NewCase {
+            guild_id: &input.guild_id,
+            target_user_id: &input.user_id,
+            moderator_id: &input.moderator_id,
+            action_type: "jail",
+            reason: input.reason.as_deref(),
+            status: "active",
+            expires_at: input.release_at.as_deref(),
+            jail_record_id: Some(record_id),
+            related_case_id: None,
+        },
+    )
+    .await
+    .context("Failed to create jail moderation case")?;
 
     for role in &input.roles {
         sqlx::query(
@@ -206,6 +224,7 @@ pub async fn release_jail(
     expired: bool,
 ) -> anyhow::Result<bool> {
     let status = if expired { "expired" } else { "released" };
+    let mut tx = pool.begin().await?;
 
     let result = sqlx::query(
         "UPDATE jail_records
@@ -217,10 +236,69 @@ pub async fn release_jail(
     .bind(status)
     .bind(released_by)
     .bind(record_id)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
 
-    Ok(result.rows_affected() == 1)
+    if result.rows_affected() != 1 {
+        tx.rollback().await?;
+        return Ok(false);
+    }
+
+    let (guild_id, user_id): (String, String) =
+        sqlx::query_as("SELECT guild_id, user_id FROM jail_records WHERE id = ?")
+            .bind(record_id)
+            .fetch_one(&mut *tx)
+            .await
+            .context("Failed to load released jail record")?;
+    let jail_case_id: i64 = sqlx::query_scalar(
+        "SELECT id FROM moderation_cases WHERE jail_record_id = ? AND action_type = 'jail'",
+    )
+    .bind(record_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .context("Failed to retrieve jail moderation case")?
+    .context("No moderation case exists for the jail record")?;
+
+    let release_case_type = if expired { "jail_expired" } else { "unjail" };
+    let release_status = if expired { "expired" } else { "completed" };
+    sqlx::query("UPDATE moderation_cases SET status = ? WHERE id = ?")
+        .bind(release_status)
+        .bind(jail_case_id)
+        .execute(&mut *tx)
+        .await
+        .context("Failed to close jail moderation case")?;
+
+    let event_type = if expired { "expired" } else { "released" };
+    moderation_case_repository::append_event_in_transaction(
+        &mut tx,
+        jail_case_id,
+        Some(released_by),
+        event_type,
+        "",
+    )
+    .await?;
+
+    moderation_case_repository::create_in_transaction(
+        &mut tx,
+        NewCase {
+            guild_id: &guild_id,
+            target_user_id: &user_id,
+            moderator_id: released_by,
+            action_type: release_case_type,
+            reason: None,
+            status: "completed",
+            expires_at: None,
+            jail_record_id: None,
+            related_case_id: Some(jail_case_id),
+        },
+    )
+    .await
+    .context("Failed to create sentence release case")?;
+
+    tx.commit()
+        .await
+        .context("Failed to commit sentence release")?;
+    Ok(true)
 }
 
 /// Marks an active prisoner as having left the server.

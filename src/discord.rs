@@ -4,6 +4,9 @@ use std::collections::{HashMap, HashSet};
 use std::io::SeekFrom;
 use std::time::{Duration, Instant};
 
+use crate::commands::cases::{
+    CaseCommand, CaseNoteCommand, MemberHistoryCommand, TimeoutCommand, WarnCommand,
+};
 use crate::commands::everyday::{
     AvatarCommand, ChooseCommand, CoinFlipCommand, RollCommand, ServerInfoCommand, UptimeCommand,
     UserInfoCommand,
@@ -95,6 +98,11 @@ pub async fn run(
 
     let commands = [
         PingCommand::create_command().into(),
+        WarnCommand::create_command().into(),
+        TimeoutCommand::create_command().into(),
+        CaseCommand::create_command().into(),
+        CaseNoteCommand::create_command().into(),
+        MemberHistoryCommand::create_command().into(),
         AvatarCommand::create_command().into(),
         UserInfoCommand::create_command().into(),
         ServerInfoCommand::create_command().into(),
@@ -1020,6 +1028,128 @@ async fn handle_interaction(
                 &format!("⏱️ Online for **{days}d {hours}h {minutes}m {seconds}s**."),
             )
             .await?;
+        }
+
+        "warn" => {
+            let parsed =
+                WarnCommand::from_interaction(CommandInputData::from((**command).clone()))?;
+            let target_id = parsed.member;
+            let reason = parsed.reason;
+            let guild_id = interaction
+                .guild_id
+                .context("This command can only be used in a server")?;
+            let actor_id = interaction
+                .author_id()
+                .context("Could not identify the moderator")?;
+
+            defer_ephemeral_interaction(http, application_id, &interaction).await?;
+            let result = crate::commands::cases::record_warning(
+                http, pool, guild_id, actor_id, target_id, &reason,
+            )
+            .await;
+
+            let message = match result {
+                Ok(case_id) => format!("Warning recorded as case `#{case_id}` for <@{target_id}>."),
+                Err(error) => format!("Could not record warning: {error:#}"),
+            };
+            edit_deferred_response(http, application_id, &interaction, &message).await?;
+        }
+
+        "timeout" => {
+            let parsed =
+                TimeoutCommand::from_interaction(CommandInputData::from((**command).clone()))?;
+            let target_id = parsed.member;
+            let duration = parsed.duration;
+            let reason = parsed.reason;
+            let guild_id = interaction
+                .guild_id
+                .context("This command can only be used in a server")?;
+            let actor_id = interaction
+                .author_id()
+                .context("Could not identify the moderator")?;
+            defer_ephemeral_interaction(http, application_id, &interaction).await?;
+            let result = crate::commands::cases::apply_timeout(
+                http, pool, guild_id, actor_id, target_id, &duration, &reason,
+            )
+            .await;
+
+            let message = match result {
+                Ok(case_id) => {
+                    format!(
+                        "<@{target_id}> was timed out. Case `#{case_id}` expires at the recorded time."
+                    )
+                }
+                Err(error) => format!("Could not complete timeout: {error:#}"),
+            };
+            edit_deferred_response(http, application_id, &interaction, &message).await?;
+        }
+
+        "case" => {
+            let parsed =
+                CaseCommand::from_interaction(CommandInputData::from((**command).clone()))?;
+            let case_id = parsed.id;
+            let guild_id = interaction
+                .guild_id
+                .context("This command can only be used in a server")?;
+            let actor_id = interaction
+                .author_id()
+                .context("Could not identify the user")?;
+
+            defer_ephemeral_interaction(http, application_id, &interaction).await?;
+            let result =
+                crate::commands::cases::case_details(http, pool, guild_id, actor_id, case_id).await;
+            let message = match result {
+                Ok(message) => message,
+                Err(error) => format!("Could not retrieve case: {error:#}"),
+            };
+            edit_deferred_response(http, application_id, &interaction, &message).await?;
+        }
+
+        "casenote" => {
+            let parsed =
+                CaseNoteCommand::from_interaction(CommandInputData::from((**command).clone()))?;
+            let case_id = parsed.id;
+            let note = parsed.note;
+            let guild_id = interaction
+                .guild_id
+                .context("This command can only be used in a server")?;
+            let actor_id = interaction
+                .author_id()
+                .context("Could not identify the moderator")?;
+
+            defer_ephemeral_interaction(http, application_id, &interaction).await?;
+            let result = crate::commands::cases::add_case_note(
+                http, pool, guild_id, actor_id, case_id, &note,
+            )
+            .await;
+            let message = match result {
+                Ok(()) => format!("Internal note added to case `#{case_id}`."),
+                Err(error) => format!("Could not add case note: {error:#}"),
+            };
+            edit_deferred_response(http, application_id, &interaction, &message).await?;
+        }
+
+        "memberhistory" => {
+            let parsed = MemberHistoryCommand::from_interaction(CommandInputData::from(
+                (**command).clone(),
+            ))?;
+            let target_id = parsed.member;
+            let guild_id = interaction
+                .guild_id
+                .context("This command can only be used in a server")?;
+            let actor_id = interaction
+                .author_id()
+                .context("Could not identify the moderator")?;
+
+            defer_ephemeral_interaction(http, application_id, &interaction).await?;
+            let result =
+                crate::commands::cases::member_history(http, pool, guild_id, actor_id, target_id)
+                    .await;
+            let message = match result {
+                Ok(message) => message,
+                Err(error) => format!("Could not retrieve member history: {error:#}"),
+            };
+            edit_deferred_response(http, application_id, &interaction, &message).await?;
         }
 
         "help" => {
@@ -2974,7 +3104,7 @@ async fn edit_deferred_prisoner_page(
     Ok(())
 }
 
-async fn ensure_moderator(
+pub(crate) async fn ensure_moderator(
     http: &HttpClient,
     pool: &SqlitePool,
     guild_id: Id<GuildMarker>,
@@ -3079,7 +3209,7 @@ async fn ensure_admin_or_owner(
     .await
 }
 
-async fn ensure_permission(
+pub(crate) async fn ensure_permission(
     http: &HttpClient,
     guild_id: Id<GuildMarker>,
     member_id: Id<UserMarker>,

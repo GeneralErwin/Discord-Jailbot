@@ -107,7 +107,7 @@ pub async fn page(
     }
     embeds.extend(cards);
 
-    let components = roster_components(guild_id, owner_id, page, page_count, &records, &names);
+    let components = roster_components(guild_id, owner_id, page, page_count, &records);
     let attachments = terminal_attachment();
     Ok(PrisonerPage {
         records,
@@ -594,7 +594,6 @@ fn roster_components(
     page: usize,
     page_count: usize,
     records: &[JailRecord],
-    names: &[String],
 ) -> Vec<Component> {
     let inspect_disabled = records.is_empty();
     let action_row = row(vec![
@@ -635,7 +634,6 @@ fn roster_components(
     let mut components = action_row;
     components.extend(page_select);
     components.extend(navigation);
-    let _ = names;
     components
 }
 
@@ -881,7 +879,7 @@ mod tests {
     #[test]
     fn roster_component_custom_ids_are_unique_on_first_and_last_pages() {
         for (page, page_count) in [(1, 1), (1, 2), (2, 2)] {
-            let components = roster_components(Id::new(1), Id::new(2), page, page_count, &[], &[]);
+            let components = roster_components(Id::new(1), Id::new(2), page, page_count, &[]);
             let mut ids = HashSet::new();
 
             for component in components {
