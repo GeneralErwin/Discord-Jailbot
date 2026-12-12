@@ -6,4 +6,5 @@ Wants=network-online.target
 [Service]
 Type=oneshot
 WorkingDirectory=/root/Coughing Baby VS hydrogen bomb
+Environment=HOME=/root
 ExecStart=/usr/bin/bash scripts/autoupdate.sh
