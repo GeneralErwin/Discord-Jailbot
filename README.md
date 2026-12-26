@@ -167,7 +167,7 @@ The bot creates its database automatically at `data/jail.sqlite3` and applies mi
 
 The optional website adapter keeps the Rust process and SQLite database in charge of bot behavior. Configure `CONTROL_PLANE_URL`, `CONTROL_PLANE_KEY_ID`, and `CONTROL_PLANE_SECRET` to enable signed inventory, heartbeat, config polling, and the durable config outbox. The key ID and secret must match `BOT_API_KEY_ID` and `BOT_API_SECRET` in the website deployment. Use an HTTPS origin and a distinct random secret of at least 32 bytes; never reuse the Discord bot token. Migration `0004_control_plane_sync.sql` runs through the existing SQLx migration runner.
 
-See the web project's `docs/bot-api.md` for the request protocol and `docs/rust-adapter.md` for deployment and verification steps. If the control-plane variables are unset, the adapter stays off and existing bot behavior remains available.
+See the [JailBot-Website repository](https://github.com/GeneralErwin/JailBot-Website), its [signed bot API contract](https://github.com/GeneralErwin/JailBot-Website/blob/main/docs/bot-api.md), and [adapter deployment guide](https://github.com/GeneralErwin/JailBot-Website/blob/main/docs/rust-adapter.md) for the matching server-side implementation and verification steps. If the control-plane variables are unset, the adapter stays off and existing bot behavior remains available.
 
 ## Discord setup
 
