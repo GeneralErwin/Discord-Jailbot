@@ -1010,7 +1010,7 @@ async fn handle_interaction(
                 http,
                 application_id,
                 &interaction,
-                &format!("🎯 I choose: **{chosen}**"),
+                &format!("🎯 Selected: **{chosen}**"),
             )
             .await?;
         }
@@ -3126,6 +3126,20 @@ pub(crate) async fn ensure_moderator(
         bail!("The server owner cannot be moderated.");
     }
 
+    let moderator = http
+        .guild_member(guild_id, moderator_id)
+        .await?
+        .model()
+        .await?;
+
+    let roles = http.roles(guild_id).await?.models().await?;
+
+    if moderator.roles.iter().any(|role_id| {
+        roles.iter().any(|role| role.id == *role_id && role.permissions.contains(Permissions::ADMINISTRATOR))
+    }) {
+        return Ok(());
+    }
+
     let config = crate::database::config_repository::get_guild_config(pool, &guild_id.to_string())
         .await?
         .context("Run `/set moderator role` to configure who may jail members")?;
@@ -3135,19 +3149,11 @@ pub(crate) async fn ensure_moderator(
         .context("The configured moderator role ID is invalid")?;
     let moderator_role_id = Id::<RoleMarker>::new(moderator_role_id);
 
-    let moderator = http
-        .guild_member(guild_id, moderator_id)
-        .await?
-        .model()
-        .await?;
-
     let target = http
         .guild_member(guild_id, target_id)
         .await?
         .model()
         .await?;
-
-    let roles = http.roles(guild_id).await?.models().await?;
 
     let mut moderator_highest = 0_i64;
     let mut has_moderator_role = false;

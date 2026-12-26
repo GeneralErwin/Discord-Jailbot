@@ -104,6 +104,18 @@ pub async fn handle_audit_entry(
     if !config.quarantine_enabled {
         return Ok(());
     }
+    if !matches!(
+        entry.action_type,
+        AuditLogEventType::MemberRoleUpdate
+            | AuditLogEventType::RoleCreate
+            | AuditLogEventType::RoleUpdate
+            | AuditLogEventType::ChannelOverwriteCreate
+            | AuditLogEventType::ChannelOverwriteUpdate
+            | AuditLogEventType::ChannelDelete
+            | AuditLogEventType::WebhookCreate
+    ) {
+        return Ok(());
+    }
 
     let Some(actor_id) = entry.user_id else {
         return Ok(());
@@ -115,6 +127,18 @@ pub async fn handle_audit_entry(
         .id;
     if actor_id == bot_id {
         return Ok(());
+    }
+
+    match actor_is_privileged(http, guild_id, actor_id).await {
+        Ok(true) => {
+            tracing::debug!(guild_id = %guild_id, actor_id = %actor_id, "Skipping quarantine enforcement for the server owner or an Administrator");
+            return Ok(());
+        }
+        Ok(false) => {}
+        Err(error) => {
+            tracing::warn!(?error, guild_id = %guild_id, actor_id = %actor_id, "Could not verify audit actor privileges; skipping automated punishment");
+            return Ok(());
+        }
     }
 
     let mut quarantined_reason: Option<String> = None;
@@ -369,6 +393,7 @@ pub async fn handle_webhook_message(
     let Some(guild_id) = message.guild_id else {
         return Ok(());
     };
+    // Human-authored messages are not handled by this webhook-only containment path.
     if message.webhook_id.is_none()
         || !(message.mention_everyone || message.mentions.len() + message.mention_roles.len() >= 5)
     {
@@ -387,9 +412,6 @@ pub async fn handle_webhook_message(
     if !webhook_cooldown_ready(runtime, guild_id, now) {
         return Ok(());
     }
-    runtime.last_webhook_containment.insert(guild_id.get(), now);
-    let containment = contain_webhook_raid(http, guild_id).await;
-
     let recent_actor = runtime
         .webhook_creates
         .get(&guild_id.get())
@@ -400,11 +422,38 @@ pub async fn handle_webhook_message(
                 .find(|(time, _)| now.duration_since(*time) <= WEBHOOK_WINDOW)
                 .map(|(_, actor)| *actor)
         });
+    let webhook_id = message.webhook_id.context("Webhook ID disappeared from a webhook message")?;
+    let webhooks = ratelimit::guard(Lane::Read, http.guild_webhooks(guild_id))
+        .await?
+        .models()
+        .await?;
+    let webhook_owner = webhooks
+        .iter()
+        .find(|webhook| webhook.id.get() == webhook_id.get())
+        .and_then(|webhook| webhook.user.as_ref().map(|user| user.id));
+    let suspected_actor = webhook_owner.or(recent_actor);
+    if let Some(actor) = suspected_actor {
+        match actor_is_privileged(http, guild_id, actor).await {
+            Ok(true) => {
+                tracing::debug!(guild_id = %guild_id, actor_id = %actor, "Ignoring a mass-mention webhook owned by the server owner or an Administrator");
+                return Ok(());
+            }
+            Ok(false) => {}
+            Err(error) => {
+                tracing::warn!(?error, guild_id = %guild_id, actor_id = %actor, "Could not verify webhook owner privileges; skipping automated containment");
+                return Ok(());
+            }
+        }
+    }
+
+    runtime.last_webhook_containment.insert(guild_id.get(), now);
+    let containment = contain_webhook_raid(http, guild_id).await;
+
     let mut detail = match containment {
         Ok(()) => "A webhook sent a mass-mention message. All guild webhooks were deleted and Manage Webhooks permissions removed.".to_owned(),
         Err(error) => format!("A webhook sent a mass-mention message, but containment was incomplete: {error:#}"),
     };
-    if let Some(actor) = recent_actor {
+    if let Some(actor) = suspected_actor {
         match quarantine_actor(
             http,
             pool,
@@ -541,6 +590,35 @@ async fn restore_channel_overwrite(
         ),
     }
     Ok(())
+}
+
+async fn actor_is_privileged(
+    http: &HttpClient,
+    guild_id: Id<GuildMarker>,
+    actor_id: Id<UserMarker>,
+) -> anyhow::Result<bool> {
+    let guild = ratelimit::guard(Lane::Read, http.guild(guild_id))
+        .await?
+        .model()
+        .await?;
+    if guild.owner_id == actor_id {
+        return Ok(true);
+    }
+
+    let member = ratelimit::guard(Lane::Read, http.guild_member(guild_id, actor_id))
+        .await?
+        .model()
+        .await?;
+    let roles = ratelimit::guard(Lane::Read, http.roles(guild_id))
+        .await?
+        .models()
+        .await?;
+
+    Ok(member.roles.iter().any(|role_id| {
+        roles.iter().any(|role| {
+            role.id == *role_id && role.permissions.contains(Permissions::ADMINISTRATOR)
+        })
+    }))
 }
 
 async fn module_is_enabled(pool: &SqlitePool, guild_id: &str, key: &str) -> anyhow::Result<bool> {

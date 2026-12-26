@@ -1,12 +1,15 @@
 use anyhow::Context;
 use futures_util::future::join_all;
+use font8x8::{BASIC_FONTS, UnicodeFonts};
+use image::{DynamicImage, ImageFormat, Rgba, RgbaImage, imageops::{self, FilterType}};
+use std::{io::Cursor, time::Duration};
 use sqlx::SqlitePool;
 use twilight_http::Client as HttpClient;
 use twilight_model::{
     channel::message::{
         Component, Embed,
         component::{ActionRow, Button, ButtonStyle, SelectMenu, SelectMenuOption, SelectMenuType},
-        embed::{EmbedField, EmbedFooter, EmbedImage, EmbedThumbnail},
+        embed::{EmbedAuthor, EmbedField, EmbedFooter, EmbedImage, EmbedThumbnail},
     },
     guild::Member,
     http::attachment::Attachment,
@@ -29,6 +32,18 @@ const TERMINAL_IMAGE: &[u8] = include_bytes!("../assets/prisoner_terminal.png");
 const IMAGE_FILENAME: &str = "prisoner_terminal.png";
 const COLOR_TERMINAL: u32 = 0x1D_5B_A8;
 const COLOR_RECORD: u32 = 0x29_7A_4C;
+const BADGE_ICON: &str = "https://cdn.jsdelivr.net/gh/twitter/twemoji@latest/assets/72x72/1f6e1.png";
+
+struct RosterImageEntry {
+    display_name: String,
+    user_id: String,
+    record_id: i64,
+    reason: String,
+    arrested: String,
+    expiry: String,
+    moderator_id: String,
+    avatar_url: String,
+}
 
 pub struct PrisonerPage {
     pub records: Vec<JailRecord>,
@@ -73,6 +88,7 @@ pub async fn page(
 
     let mut names = Vec::with_capacity(records.len());
     let mut cards = Vec::with_capacity(records.len());
+    let mut roster_entries = Vec::with_capacity(records.len());
     for (index, ((record, user_id), member)) in
         records.iter().zip(user_ids).zip(members).enumerate()
     {
@@ -91,6 +107,16 @@ pub async fn page(
             .map(|member| avatar_url(user_id, member.user.avatar))
             .unwrap_or_else(|| default_avatar_url(user_id));
         names.push(display_name.clone());
+        roster_entries.push(RosterImageEntry {
+            display_name: display_name.clone(),
+            user_id: record.user_id.clone(),
+            record_id: record.id,
+            reason: record.reason.as_deref().unwrap_or("No reason provided").to_owned(),
+            arrested: short_date(&record.jailed_at),
+            expiry: record.release_at.as_deref().map(short_date).unwrap_or_else(|| "Indefinite".to_owned()),
+            moderator_id: record.moderator_id.clone(),
+            avatar_url: avatar.clone(),
+        });
         cards.push(roster_card(record, &display_name, &avatar, page, index + 1));
     }
 
@@ -108,7 +134,7 @@ pub async fn page(
     embeds.extend(cards);
 
     let components = roster_components(guild_id, owner_id, page, page_count, &records);
-    let attachments = terminal_attachment();
+    let attachments = roster_attachment(&roster_entries, page, page_count, total).await?;
     Ok(PrisonerPage {
         records,
         names,
@@ -219,7 +245,12 @@ pub async fn inspection_embeds(
     };
 
     let mut detail = Embed {
-        author: None,
+        author: Some(EmbedAuthor {
+            icon_url: Some(BADGE_ICON.to_owned()),
+            name: "JAILBOT / SUBJECT FILE".to_owned(),
+            proxy_icon_url: None,
+            url: None,
+        }),
         color: Some(COLOR_RECORD),
         description: Some(format!(
             "Full active record for **{display_name}**. Member ID: `{user_id}` | guild `{guild_id}` | record `#{}`",
@@ -495,7 +526,12 @@ pub fn confirm_release_embeds(record: &JailRecord, display_name: &str, avatar: &
     );
     banner.thumbnail = None;
     let mut card = Embed {
-        author: None,
+        author: Some(EmbedAuthor {
+            icon_url: Some(BADGE_ICON.to_owned()),
+            name: "JAILBOT / RELEASE REVIEW".to_owned(),
+            proxy_icon_url: None,
+            url: None,
+        }),
         color: Some(COLOR_RECORD),
         description: Some(format!(
             "Release **{display_name}** (`{}`)? Their original nickname and restorable roles will be restored.",
@@ -556,15 +592,143 @@ pub fn terminal_attachment() -> Vec<Attachment> {
     vec![attachment]
 }
 
+async fn roster_attachment(
+    entries: &[RosterImageEntry],
+    page: usize,
+    page_count: usize,
+    total: i64,
+) -> anyhow::Result<Vec<Attachment>> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .user_agent("Discord-Jailbot/0.1")
+        .build()?;
+    let avatars = join_all(entries.iter().map(|entry| fetch_avatar(&client, &entry.avatar_url))).await;
+    let image = render_roster_image(entries, &avatars, page, page_count, total);
+    let mut output = Cursor::new(Vec::new());
+    DynamicImage::ImageRgba8(image).write_to(&mut output, ImageFormat::Png)?;
+    let mut attachment = Attachment::from_bytes(IMAGE_FILENAME.to_owned(), output.into_inner(), 0);
+    attachment.description("Live prisoner roster with member portraits, IDs, sentence details, and custody records".to_owned());
+    Ok(vec![attachment])
+}
+
+async fn fetch_avatar(client: &reqwest::Client, url: &str) -> Option<RgbaImage> {
+    let bytes = client.get(url).send().await.ok()?.error_for_status().ok()?.bytes().await.ok()?;
+    let decoded = image::load_from_memory(&bytes).ok()?.to_rgba8();
+    let side = decoded.width().min(decoded.height());
+    if side == 0 { return None; }
+    let left = (decoded.width() - side) / 2;
+    let top = (decoded.height() - side) / 2;
+    let square = imageops::crop_imm(&decoded, left, top, side, side).to_image();
+    Some(imageops::resize(&square, 112, 112, FilterType::Lanczos3))
+}
+
+fn render_roster_image(
+    entries: &[RosterImageEntry],
+    avatars: &[Option<RgbaImage>],
+    page: usize,
+    page_count: usize,
+    total: i64,
+) -> RgbaImage {
+    let mut canvas = RgbaImage::from_pixel(1200, 760, Rgba([17, 35, 48, 255]));
+    let navy = Rgba([20, 49, 72, 255]);
+    let panel = Rgba([12, 27, 35, 255]);
+    let green = Rgba([112, 255, 164, 255]);
+    let muted = Rgba([176, 205, 190, 255]);
+    let white = Rgba([238, 246, 242, 255]);
+    let line = Rgba([49, 105, 83, 255]);
+
+    fill_rect(&mut canvas, 0, 0, 1200, 86, navy);
+    draw_border(&mut canvas, 10, 8, 1180, 744, Rgba([190, 204, 207, 255]));
+    draw_text(&mut canvas, 34, 24, "JAILBOT / PRISONER CONTROL", white, 3, 38);
+    draw_text(&mut canvas, 36, 62, "SECURE DETENTION DATABASE", green, 1, 60);
+    fill_rect(&mut canvas, 24, 98, 1152, 42, Rgba([27, 58, 68, 255]));
+    draw_text(&mut canvas, 42, 114, "ACTIVE CUSTODY ROSTER", green, 2, 42);
+    draw_text(&mut canvas, 850, 116, &format!("PAGE {page}/{page_count}  |  TOTAL {total}"), white, 1, 40);
+
+    if entries.is_empty() {
+        draw_border(&mut canvas, 30, 170, 1140, 500, panel);
+        draw_text(&mut canvas, 390, 380, "NO ACTIVE PRISONERS", green, 3, 28);
+    }
+
+    for (index, entry) in entries.iter().take(4).enumerate() {
+        let x = 28 + (index as u32 % 2) * 574;
+        let y = 158 + (index as u32 / 2) * 270;
+        fill_rect(&mut canvas, x, y, 552, 250, panel);
+        draw_border(&mut canvas, x, y, 552, 250, line);
+        fill_rect(&mut canvas, x + 2, y + 2, 548, 30, Rgba([28, 62, 70, 255]));
+        draw_text(&mut canvas, x + 14, y + 11, &format!("CUSTODY RECORD #{:04}", entry.record_id), green, 1, 46);
+
+        let avatar_x = x + 18;
+        let avatar_y = y + 48;
+        fill_rect(&mut canvas, avatar_x - 3, avatar_y - 3, 118, 118, Rgba([181, 196, 184, 255]));
+        if let Some(Some(avatar)) = avatars.get(index) {
+            imageops::overlay(&mut canvas, avatar, avatar_x as i64, avatar_y as i64);
+        } else {
+            fill_rect(&mut canvas, avatar_x, avatar_y, 112, 112, Rgba([35, 74, 62, 255]));
+            draw_text(&mut canvas, avatar_x + 17, avatar_y + 47, "NO PHOTO", white, 1, 12);
+        }
+
+        let tx = x + 148;
+        draw_text(&mut canvas, tx, y + 52, &entry.display_name, white, 2, 22);
+        draw_text(&mut canvas, tx, y + 84, &format!("USER ID: {}", entry.user_id), muted, 1, 43);
+        draw_text(&mut canvas, tx, y + 104, &format!("RECORD: #{}", entry.record_id), green, 1, 43);
+        draw_text(&mut canvas, tx, y + 124, &format!("ARRESTED: {}", entry.arrested), muted, 1, 43);
+        draw_text(&mut canvas, tx, y + 144, &format!("EXPIRES: {}", entry.expiry), muted, 1, 43);
+        fill_rect(&mut canvas, x + 16, y + 174, 520, 1, line);
+        draw_text(&mut canvas, x + 18, y + 188, &format!("REASON: {}", entry.reason), white, 1, 61);
+        draw_text(&mut canvas, x + 18, y + 210, &format!("MODERATOR ID: {}", entry.moderator_id), muted, 1, 61);
+    }
+
+    fill_rect(&mut canvas, 24, 710, 1152, 26, Rgba([225, 228, 217, 255]));
+    draw_text(&mut canvas, 38, 719, "AUTHORIZED STAFF VIEW  /  LIVE DATABASE SNAPSHOT", Rgba([35, 58, 70, 255]), 1, 65);
+    canvas
+}
+
+fn fill_rect(image: &mut RgbaImage, x: u32, y: u32, width: u32, height: u32, color: Rgba<u8>) {
+    let right = x.saturating_add(width).min(image.width());
+    let bottom = y.saturating_add(height).min(image.height());
+    for py in y.min(image.height())..bottom {
+        for px in x.min(image.width())..right { image.put_pixel(px, py, color); }
+    }
+}
+
+fn draw_border(image: &mut RgbaImage, x: u32, y: u32, width: u32, height: u32, color: Rgba<u8>) {
+    fill_rect(image, x, y, width, 2, color);
+    fill_rect(image, x, y, 2, height, color);
+    fill_rect(image, x, y + height.saturating_sub(2), width, 2, color);
+    fill_rect(image, x + width.saturating_sub(2), y, 2, height, color);
+}
+
+fn draw_text(image: &mut RgbaImage, x: u32, y: u32, value: &str, color: Rgba<u8>, scale: u32, max_chars: usize) {
+    for (index, original) in value.chars().take(max_chars).enumerate() {
+        let character = if original.is_ascii() { original.to_ascii_uppercase() } else { '?' };
+        if let Some(glyph) = BASIC_FONTS.get(character).or_else(|| BASIC_FONTS.get('?')) {
+            for (row, bits) in glyph.iter().enumerate() {
+                for column in 0..8 {
+                    if *bits & (1_u8 << column) != 0 {
+                        fill_rect(image, x + (index as u32 * 9 + column as u32) * scale,
+                            y + row as u32 * scale, scale, scale, color);
+                    }
+                }
+            }
+        }
+    }
+}
+
 pub fn terminal_embed(title: &str, description: &str) -> Embed {
     Embed {
-        author: None,
+        author: Some(EmbedAuthor {
+            icon_url: Some(BADGE_ICON.to_owned()),
+            name: "JAILBOT / DETENTION DATABASE".to_owned(),
+            proxy_icon_url: None,
+            url: None,
+        }),
         color: Some(COLOR_TERMINAL),
         description: Some(truncate(description, 4096)),
         fields: Vec::new(),
         flags: None,
         footer: Some(EmbedFooter {
-            icon_url: None,
+            icon_url: Some(BADGE_ICON.to_owned()),
             proxy_icon_url: None,
             text: "PRISONER DATABASE | AUTHORIZED STAFF VIEW".to_owned(),
         }),
@@ -684,7 +848,12 @@ fn roster_card(
     index: usize,
 ) -> Embed {
     Embed {
-        author: None,
+        author: Some(EmbedAuthor {
+            icon_url: Some(BADGE_ICON.to_owned()),
+            name: "JAILBOT / SUBJECT RECORD".to_owned(),
+            proxy_icon_url: None,
+            url: None,
+        }),
         color: Some(COLOR_RECORD),
         description: Some(format!(
             "Member ID: `{}` | Record `#{}`",

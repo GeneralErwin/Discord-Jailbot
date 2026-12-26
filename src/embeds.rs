@@ -4,7 +4,7 @@ use twilight_model::{
     channel::message::component::{ActionRow, Button, ButtonStyle, Component},
     channel::message::{
         Embed,
-        embed::{EmbedField, EmbedFooter},
+        embed::{EmbedAuthor, EmbedField, EmbedFooter},
     },
     util::Timestamp,
 };
@@ -13,6 +13,7 @@ const COLOR_SUCCESS: u32 = 0x57_F2_87;
 const COLOR_INFO: u32 = 0x58_65_F2;
 const COLOR_WARNING: u32 = 0xFE_E7_5C;
 const COLOR_ERROR: u32 = 0xED_42_45;
+const BADGE_ICON: &str = "https://cdn.jsdelivr.net/gh/twitter/twemoji@latest/assets/72x72/1f6e1.png";
 
 /// Turn a command's existing message into the standard branded response embed.
 pub fn response(message: &str) -> Embed {
@@ -393,7 +394,7 @@ pub fn status(
     };
     branded_embed(
         format!("\u{1F7E2} Bot status - {state}"),
-        Some("If you can read this, the bot is live. This page shows the running build and the last auto-update result.".to_owned()),
+        Some("Service health, running build, and the most recent deployment check.".to_owned()),
         vec![
             EmbedField { inline: true, name: "Live".to_owned(), value: "Yes".to_owned() },
             EmbedField { inline: true, name: "Run time".to_owned(), value: uptime.to_owned() },
@@ -470,13 +471,18 @@ fn branded_embed(
     footer: &str,
 ) -> Embed {
     Embed {
-        author: None,
+        author: Some(EmbedAuthor {
+            icon_url: Some(BADGE_ICON.to_owned()),
+            name: "JAILBOT / SERVER SECURITY".to_owned(),
+            proxy_icon_url: None,
+            url: None,
+        }),
         color: Some(color),
         description: description.map(|value| truncate(&value, 4096)),
         fields,
         flags: None,
         footer: Some(EmbedFooter {
-            icon_url: None,
+            icon_url: Some(BADGE_ICON.to_owned()),
             proxy_icon_url: None,
             text: footer.to_owned(),
         }),
